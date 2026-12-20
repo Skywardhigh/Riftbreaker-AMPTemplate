@@ -1,7 +1,9 @@
 """Offline checks. Run from the repository root with python -m unittest discover -s tests."""
 
+from io import StringIO
 import json
 from pathlib import Path, PureWindowsPath
+import re
 import unittest
 
 
@@ -9,8 +11,44 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = "the-riftbreaker.kvp"
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def load_json(stream):
+    return json.load(stream, object_pairs_hook=unique_object)
+
+
 def read_json(name):
-    return json.loads((ROOT / name).read_text(encoding="utf-8-sig"))
+    with (ROOT / name).open(encoding="utf-8-sig") as stream:
+        return load_json(stream)
+
+
+def parse_port(value):
+    # bool is an int subclass, and int(float) silently truncates.
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        return int(value)
+    raise ValueError(f"Expected an integer port, got {value!r}")
+
+
+class ValidationTests(unittest.TestCase):
+    def test_port_requires_an_integer_or_decimal_digits(self):
+        for value in (6321.5, 6321.0, True, False, "6_321", "+6321", "6321.5", ""):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_port(value)
+        self.assertEqual(parse_port(6321), 6321)
+        self.assertEqual(parse_port("6321"), 6321)
+
+    def test_duplicate_json_keys_cannot_mask_a_conflicting_port(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate JSON key: Port"):
+            load_json(StringIO('[{"Port": 1, "Port": 6321}]'))
 
 
 class TemplateTests(unittest.TestCase):
@@ -32,7 +70,6 @@ class TemplateTests(unittest.TestCase):
         for key, filename in [
             ("Meta.ConfigManifest", "the-riftbreakerconfig.json"),
             ("Meta.MetaConfigManifest", "the-riftbreakermetaconfig.json"),
-            ("App.Ports", "the-riftbreakerports.json"),
             ("App.UpdateSources", "the-riftbreakerupdates.json"),
         ]:
             with self.subTest(key=key):
@@ -43,11 +80,17 @@ class TemplateTests(unittest.TestCase):
     def test_port_bindings_and_references(self):
         ports = {}
         bindings = set()
-        for row in read_json("the-riftbreakerports.json"):
+        include = re.fullmatch(r"@IncludeJson\[([^\[\]/\\:]+\.json)\]", self.kvp["App.Ports"])
+        self.assertIsNotNone(include, "Malformed App.Ports include")
+        filename = include.group(1)
+        self.assertTrue((ROOT / filename).is_file(), f"Missing ports file: {filename}")
+        rows = read_json(filename)
+        self.assertIsInstance(rows, list)
+        for row in rows:
             ref = row["Ref"]
             self.assertTrue(ref.strip())
             self.assertNotIn(ref, ports, f"Duplicate port reference: {ref}")
-            port = int(row["Port"])
+            port = parse_port(row["Port"])
             self.assertTrue(1 <= port <= 65535, f"Invalid port for {ref}: {port}")
             ports[ref] = port
             protocol = row["Protocol"].upper()
@@ -82,7 +125,7 @@ class TemplateTests(unittest.TestCase):
         )
 
     def test_game_id_matches_store_listing(self):
-        env = json.loads(self.kvp["App.EnvironmentVariables"])
+        env = load_json(StringIO(self.kvp["App.EnvironmentVariables"]))
         for key in ("SteamAppId", "SteamGameId", "STEAMAPPID"):
             self.assertEqual(env[key], "780310", key)
         self.assertIn("/app/780310/", self.kvp["Meta.URL"])
